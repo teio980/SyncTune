@@ -133,9 +133,10 @@ jobs:
 
             ## Changes
 
-            - **Local Baseline Fingerprint Reuse**: Persist `local_size` alongside `local_modified_ms` and FLAC `comparison_sha256` in SQLite so subsequent sync scans skip re-reading unchanged MP3 and FLAC files on desktop and Android SAF.
-            - **FLAC Scan Checkpointing**: Store and reuse FLAC comparison hashes in `scan_checkpoint` across resumed scans.
-            - **Reduced SQLite Write Overhead**: Skip redundant baseline writes when a file's baseline entry is completely unchanged.
+            - **WebDAV Weak ETag & Last-Modified Validation**: Request `getlastmodified` during `PROPFIND` scans and persist `remote_modified_ms` in SQLite so WebDAV servers using weak ETags or missing ETags can still reuse baseline hashes via size and `Last-Modified` validation.
+            - **Single-Pass Remote Scan & Transfer Reuse**: Cache downloaded remote files during scans (up to a 2 GiB budget) and reuse them directly as transfer sources instead of downloading changed tracks twice.
+            - **Metadata-Based Upload & Verification Checks**: Confirm WebDAV `PUT` uploads via remote metadata length checks, skip redundant weak-ETag re-downloads after backup verification, and reuse baseline/checkpoint metadata during the final verification pass so unchanged tracks are not reread or redownloaded.
+            - **FLAC Pending Equivalence Persistence**: Store `expected_comparison_sha256` on pending operations so resumed or newly transferred FLAC files retain their equivalence hashes without re-hashing.
 
             ## Notes
 

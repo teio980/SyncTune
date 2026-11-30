@@ -250,6 +250,25 @@ final class SyncEngine {
         return bytes;
       });
       transferPlanReady = true;
+      // Scanned WebDAV copies are only kept to serve as a transfer source.
+      // Release the ones no decision will copy to the local side.
+      final neededSources = <SyncPath>{
+        for (final item in plan)
+          if (item.sha256 != null &&
+              !item.equivalent &&
+              item.sourceSide == ContentSide.remote &&
+              item.sourcePath != null &&
+              local[item.path]?.sha256 != item.sha256)
+            item.sourcePath!,
+      };
+      for (final entry in remote.entries) {
+        final cached = entry.value.cachedFile;
+        if (cached != null &&
+            !neededSources.contains(entry.key) &&
+            await cached.exists()) {
+          await cached.delete();
+        }
+      }
       SyncDiagnostics.record('plan_summary', {
         'localCount': local.length,
         'remoteCount': remote.length,
@@ -513,6 +532,7 @@ final class SyncEngine {
         localSize: local.size,
         localModifiedMs: local.modifiedMs,
         remoteEtag: remote.etag,
+        remoteModifiedMs: remote.modifiedMs,
         remoteSize: remote.size,
       );
       if (!_sameBaseline(baseline[desired.path], next)) {
@@ -531,6 +551,7 @@ final class SyncEngine {
         localSize: local?.size ?? desired.size,
         localModifiedMs: modified,
         remoteEtag: remote?.etag,
+        remoteModifiedMs: remote?.modifiedMs,
         remoteSize: remote?.size ?? desired.size,
       );
       if (!_sameBaseline(baseline[desired.path], next)) {
@@ -551,6 +572,7 @@ final class SyncEngine {
       expectedLocalHash: desired.sha256,
       expectedRemoteHash: desired.sha256,
       expectedSize: desired.size,
+      expectedComparisonHash: desired.comparisonHash,
       previousLocalHash: desired.previousLocalHash,
       previousRemoteHash: desired.previousRemoteHash,
       previousRemoteEtag: desired.remoteEtag,
@@ -699,13 +721,13 @@ final class SyncEngine {
           }
           rethrow;
         }
-        uploadedVerification = await webDav.inspect(
+        uploadedVerification = await webDav.confirmUpload(
           settings,
           operation.path,
-          const <SyncPath, BaselineEntry>{},
+          expectedRemote,
+          operation.expectedSize,
           cache,
           cancellation,
-          purpose: 'upload_verification',
         );
         if (uploadedVerification?.sha256 != expectedRemote) {
           throw SyncFailure(
@@ -716,7 +738,13 @@ final class SyncEngine {
       }
     } finally {
       final file = remoteBefore?.cachedFile;
-      if (file != null && await file.exists()) await file.delete();
+      // The scanned copy is still needed when it is the source for the local
+      // write below; _ensureStage deletes it once staged.
+      if (file != null &&
+          file.path != scannedRemoteSource?.cachedFile?.path &&
+          await file.exists()) {
+        await file.delete();
+      }
     }
 
     cancellation.throwIfCancelled();
@@ -770,6 +798,7 @@ final class SyncEngine {
         cache,
         cancellation,
         onNetworkBytes,
+        scannedRemoteSource,
       );
       SyncDiagnostics.record('local_commit', {
         'operation': operation.id,
@@ -822,9 +851,11 @@ final class SyncEngine {
           : BaselineEntry(
               path: operation.path,
               sha256: expected,
+              comparisonHash: operation.expectedComparisonHash,
               localSize: operation.expectedSize,
               localModifiedMs: modified,
               remoteEtag: finalRemote?.etag,
+              remoteModifiedMs: finalRemote?.modifiedMs,
               remoteSize: finalRemote?.size ?? operation.expectedSize,
             );
       stateStore.finishPath(operation.id, entry);
@@ -844,7 +875,7 @@ final class SyncEngine {
     SyncPath path,
     SyncFile? observed,
   ) {
-    if (observed == null || !observed.hasStrongEtag) {
+    if (observed == null || observed.etag == null || observed.etag!.isEmpty) {
       return const <SyncPath, BaselineEntry>{};
     }
     return <SyncPath, BaselineEntry>{
@@ -853,6 +884,7 @@ final class SyncEngine {
         sha256: observed.sha256,
         localModifiedMs: observed.modifiedMs,
         remoteEtag: observed.etag,
+        remoteModifiedMs: observed.modifiedMs,
         remoteSize: observed.size,
       ),
     };
@@ -916,17 +948,15 @@ final class SyncEngine {
                 size: operation.expectedSize,
                 etag: operation.previousRemoteEtag,
               );
-        disposable = sourceFile.cachedFile;
-        if (disposable == null) {
-          final read = await webDav.prepareSource(
-            settings,
-            sourceFile,
-            cache,
-            cancellation,
-            onBytes: onNetworkBytes,
-          );
-          disposable = read;
-        }
+        // prepareSource reuses a scanned copy that still exists and otherwise
+        // downloads the source again.
+        disposable = await webDav.prepareSource(
+          settings,
+          sourceFile,
+          cache,
+          cancellation,
+          onBytes: onNetworkBytes,
+        );
         source = disposable.openRead();
       }
     }
@@ -979,12 +1009,17 @@ final class SyncEngine {
       );
     }
 
-    final checkpoint = stateStore.scanCheckpoint(reuse: false);
+    // Verification rechecks that metadata still identifies the hashes recorded
+    // by this run instead of rereading the whole library. Files whose metadata
+    // changed fall back to a full hash and are rejected unless they still match
+    // the baseline.
+    final checkpoint = stateStore.scanCheckpoint(reuse: true);
     final localScan = await localStore.scan(
       cancellation,
       onBytes: scanByte,
       onFile: scanFile,
       checkpoint: checkpoint,
+      baseline: baseline,
     );
     cancellation.throwIfCancelled();
     final remoteScan = await webDav.scan(
@@ -1036,24 +1071,30 @@ final class SyncEngine {
           path: path,
         );
       }
+      final verifiedLocal = local[path]!;
+      final verifiedRemote = remote[path]!;
       final verifiedComparison =
-          local[path]?.comparisonHash != null &&
-              local[path]?.comparisonHash == remote[path]?.comparisonHash
-          ? local[path]!.comparisonHash
+          verifiedLocal.comparisonHash != null &&
+              verifiedLocal.comparisonHash == verifiedRemote.comparisonHash
+          ? verifiedLocal.comparisonHash
           : saved!.comparisonHash;
-      final verifiedLocalSize = local[path]!.size;
       if (saved!.comparisonHash != verifiedComparison ||
-          saved.localSize != verifiedLocalSize) {
+          saved.localSize != verifiedLocal.size ||
+          saved.localModifiedMs != verifiedLocal.modifiedMs ||
+          saved.remoteEtag != verifiedRemote.etag ||
+          saved.remoteModifiedMs != verifiedRemote.modifiedMs ||
+          saved.remoteSize != verifiedRemote.size) {
         stateStore.saveUnchangedBaseline(
           BaselineEntry(
             path: path,
             sha256: saved.sha256,
             remoteSha256: saved.remoteSha256,
             comparisonHash: verifiedComparison,
-            localSize: verifiedLocalSize,
-            localModifiedMs: saved.localModifiedMs,
-            remoteEtag: saved.remoteEtag,
-            remoteSize: saved.remoteSize,
+            localSize: verifiedLocal.size,
+            localModifiedMs: verifiedLocal.modifiedMs,
+            remoteEtag: verifiedRemote.etag,
+            remoteModifiedMs: verifiedRemote.modifiedMs,
+            remoteSize: verifiedRemote.size,
           ),
         );
       }
@@ -1143,6 +1184,7 @@ final class SyncEngine {
       existing.localSize == next.localSize &&
       existing.localModifiedMs == next.localModifiedMs &&
       existing.remoteEtag == next.remoteEtag &&
+      existing.remoteModifiedMs == next.remoteModifiedMs &&
       existing.remoteSize == next.remoteSize;
 
   String _remoteBackupPath(Directory directory, String id) =>

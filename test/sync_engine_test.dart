@@ -201,7 +201,7 @@ void main() {
         editEvents
             .where((e) => e['event'] == 'download_start')
             .map((e) => e['purpose']),
-        containsAll(['backup_before_upload', 'upload_verification']),
+        ['backup_before_upload'],
       );
       expect(
         editEvents
@@ -244,7 +244,7 @@ void main() {
   );
 
   test(
-    'local checkpoints resume scans while verification always rereads files',
+    'local checkpoints reuse hashes while a non-reusing scan rereads files',
     () async {
       final state = SqliteStateStore(
         '${directory.path}${Platform.pathSeparator}local-checkpoint.sqlite',
@@ -303,6 +303,37 @@ void main() {
     },
   );
 
+  test(
+    'a changed cloud file is downloaded once unless the scan cache is full',
+    () async {
+      for (final budget in [2 * 1024 * 1024 * 1024, 0]) {
+        final name = 'song-$budget.mp3';
+        server.set(name, utf8.encode('cloud song $budget'));
+        final state = SqliteStateStore(
+          '${directory.path}${Platform.pathSeparator}cache-$budget.sqlite',
+        );
+        await state.open();
+        addTearDown(state.close);
+        final engine = SyncEngine(
+          localStore: FileLocalStore(settings.localRoot),
+          webDav: WebDavClient(scanCacheBudgetBytes: budget),
+          stateStore: state,
+        );
+
+        await _run(engine, settings);
+
+        expect(
+          await File('${settings.localRoot}${Platform.pathSeparator}$name')
+              .readAsString(),
+          'cloud song $budget',
+        );
+        // Within budget the scan's copy is the transfer source; with no budget
+        // the scan only hashes and the transfer downloads again.
+        expect(server.getCount(name), budget == 0 ? 2 : 1);
+      }
+    },
+  );
+
   test('remote scan resumes after a process restart', () async {
     server.set('first.mp3', utf8.encode('first cloud song'));
     server.set('later/song.mp3', utf8.encode('later cloud song'));
@@ -329,10 +360,11 @@ void main() {
     server.rejectListingPath = null;
     await _run(engine, settings);
 
-    // One GET was needed for the interrupted scan, and one for mandatory
-    // whole-tree verification. The resumed comparison scan reuses its hash.
+    // first.mp3 was hashed by the interrupted scan; the resumed scan reuses
+    // that hash and downloads it once more to copy it. later/song.mp3 is read
+    // once by the resumed scan, and that copy is reused for the transfer.
     expect(server.getCount('first.mp3'), 2);
-    expect(server.getCount('later/song.mp3'), 2);
+    expect(server.getCount('later/song.mp3'), 1);
     expect(state.scanCheckpointCount(), 0);
     expect(
       await File('${settings.localRoot}${Platform.pathSeparator}first.mp3')
@@ -449,17 +481,19 @@ void main() {
     final comparison = progress.firstWhere(
       (item) => item.phase == SyncPhase.comparing,
     );
-    // Scan hashing is shown separately; only the payload GET needed to
-    // materialize this remote-only file counts as transfer data.
+    // Scan hashing is shown separately. The scan kept its copy of this
+    // remote-only file, so materializing it needs no further network data.
     expect(comparison.fileCount, 1);
-    expect(comparison.totalBytes, bytes.length);
+    expect(comparison.totalBytes, 0);
 
     final verifyScan = progress.where(
       (item) => item.phase == SyncPhase.verifying && item.fileCount == null,
     );
     expect(verifyScan, isNotEmpty);
     expect(verifyScan.every((item) => item.totalBytes == null), isTrue);
-    expect(verifyScan.any((item) => item.bytesDone == bytes.length), isTrue);
+    // The verified baseline from this run is reused instead of downloading
+    // every remote file again.
+    expect(verifyScan.every((item) => item.bytesDone == 0), isTrue);
 
     final verifyPaths = progress.where(
       (item) =>
@@ -843,7 +877,32 @@ void main() {
     );
   }
 
-  test('subsequent sync scans reuse local baseline without rereading unchanged MP3 and FLAC files', () async {
+  test('uploaded FLAC records its comparison hash and is not downloaded again for verification', () async {
+    final state = SqliteStateStore('${directory.path}/flac-upload.sqlite');
+    await state.open();
+    addTearDown(state.close);
+    final engine = SyncEngine(
+      localStore: FileLocalStore(settings.localRoot),
+      webDav: WebDavClient(),
+      stateStore: state,
+    );
+    final local = testFlac(['TITLE=Song', 'ARTIST=Artist']);
+    await File('${settings.localRoot}/song.flac').writeAsBytes(local);
+
+    await _run(engine, settings);
+
+    expect(server.read('song.flac'), local);
+    expect(server.getCount('song.flac'), 0);
+    final saved = state.loadBaseline()[SyncPath.parse('song.flac')]!;
+    expect(saved.comparisonHash, isNotNull);
+    expect(saved.remoteModifiedMs, isNotNull);
+
+    await _run(engine, settings);
+    expect(server.getCount('song.flac'), 0);
+    expect(server.mutations, hasLength(1));
+  });
+
+  test('subsequent sync reuses baseline for scan and verification without rereading unchanged MP3 and FLAC files', () async {
     final state = SqliteStateStore('${directory.path}/reuse-local.sqlite');
     await state.open();
     addTearDown(state.close);
@@ -863,6 +922,8 @@ void main() {
       state.loadBaseline()[SyncPath.parse('song.flac')]?.comparisonHash,
       isNotNull,
     );
+    final mp3Gets = server.getCount('song.mp3');
+    final flacGets = server.getCount('song.flac');
 
     final lines = <String>[];
     SyncDiagnostics.writer = lines.add;
@@ -875,18 +936,37 @@ void main() {
       onProgress: progress.add,
     );
 
-    final scanning = progress.where((p) => p.phase == SyncPhase.scanning);
-    expect(scanning, isNotEmpty);
-    expect(scanning.every((p) => p.bytesDone == 0), isTrue);
+    expect(
+      progress
+          .where((p) => p.phase == SyncPhase.scanning)
+          .every((p) => p.bytesDone == 0),
+      isTrue,
+    );
+    expect(
+      progress
+          .where((p) => p.phase == SyncPhase.verifying)
+          .every((p) => p.bytesDone == 0),
+      isTrue,
+    );
+    expect(server.getCount('song.mp3'), mp3Gets);
+    expect(server.getCount('song.flac'), flacGets);
 
     final events = lines
         .map((s) => jsonDecode(s) as Map<String, dynamic>)
         .toList();
-    final localScanEvents = events
-        .where((e) => e['event'] == 'local_scan' && e['phase'] == 'scanning')
-        .toList();
-    expect(localScanEvents, hasLength(2));
-    expect(localScanEvents.every((e) => e['reuse'] == 'baseline'), isTrue);
+    for (final phase in <String>['scanning', 'verifying']) {
+      final localScanEvents = events
+          .where((e) => e['event'] == 'local_scan' && e['phase'] == phase)
+          .toList();
+      expect(localScanEvents, hasLength(2));
+      expect(localScanEvents.every((e) => e['reuse'] == 'baseline'), isTrue);
+
+      final remoteScanEvents = events
+          .where((e) => e['event'] == 'remote_scan' && e['phase'] == phase)
+          .toList();
+      expect(remoteScanEvents, hasLength(2));
+      expect(remoteScanEvents.every((e) => e['reuse'] == 'baseline'), isTrue);
+    }
   });
 }
 
@@ -1205,6 +1285,9 @@ final class MemoryWebDav {
       if (!directory && bytes != null) {
         xml.write('<d:getcontentlength>${bytes.length}</d:getcontentlength>');
         xml.write('<d:getetag>${_etag(path)}</d:getetag>');
+        xml.write(
+          '<d:getlastmodified>${_lastModified(path)}</d:getlastmodified>',
+        );
       }
       xml.write(
         '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>',
@@ -1215,6 +1298,9 @@ final class MemoryWebDav {
   }
 
   String _etag(String path) => '"${_fileVersions[path]}_${path.hashCode}"';
+  String _lastModified(String path) => HttpDate.format(
+    DateTime.utc(2025).add(Duration(minutes: _fileVersions[path] ?? 0)),
+  );
   String _normalize(String path) =>
       path.length > 1 ? path.replaceFirst(RegExp(r'/+$'), '') : path;
   String _parent(String path) => path.substring(0, path.lastIndexOf('/'));

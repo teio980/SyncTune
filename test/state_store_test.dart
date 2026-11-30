@@ -58,6 +58,7 @@ void main() {
           expectedLocalHash: List<String>.filled(64, 'a').join(),
           expectedRemoteHash: List<String>.filled(64, 'a').join(),
           expectedSize: 7,
+          expectedComparisonHash: List<String>.filled(64, 'c').join(),
           previousLocalHash: null,
           previousRemoteHash: null,
           previousRemoteEtag: null,
@@ -77,6 +78,10 @@ void main() {
         throwsA(isA<SyncFailure>()),
       );
       expect(store.loadPending(), hasLength(1));
+      expect(
+        store.loadPending().single.expectedComparisonHash,
+        List<String>.filled(64, 'c').join(),
+      );
     },
   );
 
@@ -127,6 +132,7 @@ void main() {
     expect(entry.remoteSha256, hash);
     expect(entry.comparisonHash, isNull);
     expect(entry.localSize, isNull);
+    expect(entry.remoteModifiedMs, isNull);
     expect(entry.remoteEtag, '"etag"');
     state.saveUnchangedBaseline(
       BaselineEntry(
@@ -135,6 +141,7 @@ void main() {
         localSize: 55,
         localModifiedMs: 123,
         remoteEtag: '"etag"',
+        remoteModifiedMs: 456,
         remoteSize: 55,
         comparisonHash: 'b' * 64,
       ),
@@ -144,6 +151,7 @@ void main() {
     await reopened.open();
     final updated = reopened.loadBaseline()[SyncPath.parse('song.flac')]!;
     expect(updated.localSize, 55);
+    expect(updated.remoteModifiedMs, 456);
     expect(updated.comparisonHash, 'b' * 64);
     reopened.close();
   });

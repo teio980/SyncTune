@@ -36,7 +36,8 @@ final class SqliteStateStore {
       remote_size INTEGER NOT NULL,
       remote_sha256 TEXT,
       comparison_sha256 TEXT,
-      local_size INTEGER
+      local_size INTEGER,
+      remote_modified_ms INTEGER
     )''');
     db.execute('''CREATE TABLE IF NOT EXISTS pending_operations (
       operation_id TEXT PRIMARY KEY NOT NULL,
@@ -45,6 +46,7 @@ final class SqliteStateStore {
       expected_local_sha256 TEXT,
       expected_remote_sha256 TEXT,
       expected_size INTEGER NOT NULL DEFAULT 0,
+      expected_comparison_sha256 TEXT,
       previous_local_sha256 TEXT,
       previous_remote_sha256 TEXT,
       previous_remote_etag TEXT,
@@ -81,6 +83,18 @@ final class SqliteStateStore {
     }
     if (!baselineColumns.contains('local_size')) {
       db.execute('ALTER TABLE baseline ADD COLUMN local_size INTEGER');
+    }
+    if (!baselineColumns.contains('remote_modified_ms')) {
+      db.execute('ALTER TABLE baseline ADD COLUMN remote_modified_ms INTEGER');
+    }
+    final pendingColumns = db
+        .select('PRAGMA table_info(pending_operations)')
+        .map((row) => row['name'] as String)
+        .toSet();
+    if (!pendingColumns.contains('expected_comparison_sha256')) {
+      db.execute(
+        'ALTER TABLE pending_operations ADD COLUMN expected_comparison_sha256 TEXT',
+      );
     }
     final checkpointColumns = db
         .select('PRAGMA table_info(scan_checkpoint)')
@@ -154,6 +168,8 @@ final class SqliteStateStore {
         if (name == 'baseline') 'remote_sha256',
         if (name == 'baseline') 'comparison_sha256',
         if (name == 'baseline') 'local_size',
+        if (name == 'baseline') 'remote_modified_ms',
+        if (name == 'pending_operations') 'expected_comparison_sha256',
         if (name == 'scan_checkpoint') 'comparison_sha256',
       };
       if (!columns.containsAll(expected[name]!) ||
@@ -272,7 +288,7 @@ final class SqliteStateStore {
   Map<SyncPath, BaselineEntry> loadBaseline() {
     final result = <SyncPath, BaselineEntry>{};
     for (final row in _db.select(
-      'SELECT relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size FROM baseline',
+      'SELECT relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size,remote_modified_ms FROM baseline',
     )) {
       final path = SyncPath.parse(row['relative_path'] as String);
       result[path] = BaselineEntry(
@@ -282,6 +298,7 @@ final class SqliteStateStore {
         remoteEtag: row['remote_etag'] as String?,
         remoteSize: row['remote_size'] as int,
         localSize: row['local_size'] as int?,
+        remoteModifiedMs: row['remote_modified_ms'] as int?,
         remoteSha256: row['remote_sha256'] as String?,
         comparisonHash: row['comparison_sha256'] as String?,
       );
@@ -301,6 +318,7 @@ final class SqliteStateStore {
           expectedLocalHash: row['expected_local_sha256'] as String?,
           expectedRemoteHash: row['expected_remote_sha256'] as String?,
           expectedSize: row['expected_size'] as int,
+          expectedComparisonHash: row['expected_comparison_sha256'] as String?,
           previousLocalHash: row['previous_local_sha256'] as String?,
           previousRemoteHash: row['previous_remote_sha256'] as String?,
           previousRemoteEtag: row['previous_remote_etag'] as String?,
@@ -323,9 +341,9 @@ final class SqliteStateStore {
     _db.execute(
       '''INSERT INTO pending_operations(
       operation_id,relative_path,kind,expected_local_sha256,expected_remote_sha256,expected_size,
-      previous_local_sha256,previous_remote_sha256,previous_remote_etag,source_path,source_side,local_stage,local_backup,remote_backup,
+      expected_comparison_sha256,previous_local_sha256,previous_remote_sha256,previous_remote_etag,source_path,source_side,local_stage,local_backup,remote_backup,
       local_done,remote_done,complete,needs_rescan,created_at_ms
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(operation_id) DO NOTHING''',
       <Object?>[
         operation.id,
@@ -334,6 +352,7 @@ final class SqliteStateStore {
         operation.expectedLocalHash,
         operation.expectedRemoteHash,
         operation.expectedSize,
+        operation.expectedComparisonHash,
         operation.previousLocalHash,
         operation.previousRemoteHash,
         operation.previousRemoteEtag,
@@ -358,6 +377,7 @@ final class SqliteStateStore {
         existing.expectedLocalHash != operation.expectedLocalHash ||
         existing.expectedRemoteHash != operation.expectedRemoteHash ||
         existing.expectedSize != operation.expectedSize ||
+        existing.expectedComparisonHash != operation.expectedComparisonHash ||
         existing.previousLocalHash != operation.previousLocalHash ||
         existing.previousRemoteHash != operation.previousRemoteHash ||
         existing.previousRemoteEtag != operation.previousRemoteEtag ||
@@ -436,10 +456,10 @@ final class SqliteStateStore {
         );
       } else {
         _db.execute(
-          '''INSERT INTO baseline(relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size)
-          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET
+          '''INSERT INTO baseline(relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size,remote_modified_ms)
+          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET
           sha256=excluded.sha256,local_modified_ms=excluded.local_modified_ms,
-          remote_etag=excluded.remote_etag,remote_size=excluded.remote_size,remote_sha256=excluded.remote_sha256,comparison_sha256=excluded.comparison_sha256,local_size=excluded.local_size''',
+          remote_etag=excluded.remote_etag,remote_size=excluded.remote_size,remote_sha256=excluded.remote_sha256,comparison_sha256=excluded.comparison_sha256,local_size=excluded.local_size,remote_modified_ms=excluded.remote_modified_ms''',
           <Object?>[
             entry.path.value,
             entry.sha256,
@@ -449,6 +469,7 @@ final class SqliteStateStore {
             entry.remoteSha256,
             entry.comparisonHash,
             entry.localSize,
+            entry.remoteModifiedMs,
           ],
         );
       }
@@ -467,10 +488,10 @@ final class SqliteStateStore {
     _db.execute('BEGIN IMMEDIATE');
     try {
       _db.execute(
-        '''INSERT INTO baseline(relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size)
-      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET
+        '''INSERT INTO baseline(relative_path,sha256,local_modified_ms,remote_etag,remote_size,remote_sha256,comparison_sha256,local_size,remote_modified_ms)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(relative_path) DO UPDATE SET
       sha256=excluded.sha256,local_modified_ms=excluded.local_modified_ms,
-      remote_etag=excluded.remote_etag,remote_size=excluded.remote_size,remote_sha256=excluded.remote_sha256,comparison_sha256=excluded.comparison_sha256,local_size=excluded.local_size''',
+      remote_etag=excluded.remote_etag,remote_size=excluded.remote_size,remote_sha256=excluded.remote_sha256,comparison_sha256=excluded.comparison_sha256,local_size=excluded.local_size,remote_modified_ms=excluded.remote_modified_ms''',
         <Object?>[
           entry.path.value,
           entry.sha256,
@@ -480,6 +501,7 @@ final class SqliteStateStore {
           entry.remoteSha256,
           entry.comparisonHash,
           entry.localSize,
+          entry.remoteModifiedMs,
         ],
       );
       _db.execute('COMMIT');

@@ -15,6 +15,7 @@ final class DesiredPath {
     required this.previousRemoteHash,
     required this.localModifiedMs,
     required this.remoteEtag,
+    this.comparisonHash,
     this.equivalent = false,
   });
   final SyncPath path;
@@ -26,6 +27,10 @@ final class DesiredPath {
   final String? previousRemoteHash;
   final int localModifiedMs;
   final String? remoteEtag;
+
+  /// Content equivalence hash carried by the winning side, persisted with the
+  /// operation so verification does not need to reread a transferred FLAC.
+  final String? comparisonHash;
   final bool equivalent;
 }
 
@@ -238,6 +243,7 @@ final class SyncPlanner {
     previousRemoteHash: remote?.sha256,
     localModifiedMs: local?.modifiedMs ?? winner?.modifiedMs ?? 0,
     remoteEtag: remote?.etag,
+    comparisonHash: winner?.comparisonHash,
     equivalent: equivalent,
   );
 

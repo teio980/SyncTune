@@ -70,6 +70,119 @@ void main() {
   );
 
   test(
+    'weak ETag with matching size and Last-Modified reuses the baseline',
+    () async {
+      var getCount = 0;
+      final modified = DateTime.utc(2025, 1, 2, 3, 4, 5);
+      server.listen((request) async {
+        if (request.method == 'PROPFIND') {
+          request.response.statusCode = 207;
+          request.response.write(
+            _listing(
+              etag: 'W/"v1"',
+              length: 4,
+              lastModified: HttpDate.format(modified),
+            ),
+          );
+        } else {
+          getCount++;
+          request.response.statusCode = HttpStatus.internalServerError;
+        }
+        await request.response.close();
+      });
+      final path = SyncPath.parse('song.mp3');
+      final baseline = <SyncPath, BaselineEntry>{
+        path: BaselineEntry(
+          path: path,
+          sha256: _hash('song'),
+          localModifiedMs: 0,
+          remoteEtag: 'W/"v1"',
+          remoteModifiedMs: modified.millisecondsSinceEpoch,
+          remoteSize: 4,
+        ),
+      };
+
+      final files = await WebDavClient().scan(
+        settings,
+        baseline,
+        cache,
+        CancellationToken(),
+      );
+
+      expect(getCount, 0);
+      expect(files.files.single.sha256, _hash('song'));
+      expect(files.files.single.etag, 'W/"v1"');
+      expect(files.files.single.modifiedMs, modified.millisecondsSinceEpoch);
+    },
+  );
+
+  test(
+    'missing ETag falls back to size and Last-Modified and detects changes',
+    () async {
+      var getCount = 0;
+      var content = 'song';
+      var modified = DateTime.utc(2025, 1, 2, 3, 4, 5);
+      server.listen((request) async {
+        if (request.method == 'PROPFIND') {
+          request.response.statusCode = 207;
+          request.response.write(
+            _listing(
+              length: content.length,
+              lastModified: HttpDate.format(modified),
+            ),
+          );
+        } else if (request.method == 'GET') {
+          getCount++;
+          request.response.write(content);
+        }
+        await request.response.close();
+      });
+      final path = SyncPath.parse('song.mp3');
+      final client = WebDavClient();
+
+      final first = await client.scan(
+        settings,
+        const <SyncPath, BaselineEntry>{},
+        cache,
+        CancellationToken(),
+      );
+      expect(getCount, 1);
+      expect(first.files.single.sha256, _hash('song'));
+
+      final baseline = <SyncPath, BaselineEntry>{
+        path: BaselineEntry(
+          path: path,
+          sha256: _hash('song'),
+          localModifiedMs: 0,
+          remoteEtag: null,
+          remoteModifiedMs: modified.millisecondsSinceEpoch,
+          remoteSize: 4,
+        ),
+      };
+      final unchanged = await client.scan(
+        settings,
+        baseline,
+        cache,
+        CancellationToken(),
+      );
+      expect(getCount, 1);
+      expect(unchanged.files.single.sha256, _hash('song'));
+
+      content = 'edited';
+      modified = modified.add(const Duration(seconds: 1));
+      final changed = await client.scan(
+        settings,
+        baseline,
+        cache,
+        CancellationToken(),
+      );
+      expect(getCount, 2);
+      expect(changed.files.single.sha256, _hash('edited'));
+      expect(changed.files.single.size, 6);
+    },
+  );
+
+  test(
     'weak ETag is hashed from file content and listing failures stop the scan',
     () async {
       var forbidden = false;
@@ -418,7 +531,7 @@ String _folderMetadata(String href) =>
 </d:multistatus>
 ''';
 
-String _listing({required String etag, required int? length}) =>
+String _listing({String? etag, required int? length, String? lastModified}) =>
     '''
 <?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
@@ -427,7 +540,7 @@ String _listing({required String etag, required int? length}) =>
     <d:status>HTTP/1.1 200 OK</d:status>
   </d:propstat></d:response>
   <d:response><d:href>/dav/song.mp3</d:href><d:propstat>
-    <d:prop><d:resourcetype/>${length == null ? '' : '<d:getcontentlength>$length</d:getcontentlength>'}<d:getetag>$etag</d:getetag></d:prop>
+    <d:prop><d:resourcetype/>${length == null ? '' : '<d:getcontentlength>$length</d:getcontentlength>'}${etag == null ? '' : '<d:getetag>$etag</d:getetag>'}${lastModified == null ? '' : '<d:getlastmodified>$lastModified</d:getlastmodified>'}</d:prop>
     <d:status>HTTP/1.1 200 OK</d:status>
   </d:propstat></d:response>
 </d:multistatus>

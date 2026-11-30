@@ -199,15 +199,15 @@ final class SyncScanResult {
   final List<SyncOccupiedPath> occupiedPaths;
 }
 
-/// Content hashes computed by an earlier, unfinished scan.
+/// Content hashes computed by an earlier scan of the same run.
 ///
 /// Each hash is written as soon as one file has been read, so an interrupted
 /// scan can continue without reading the same content again. A hash is only
 /// returned while the identifying metadata still matches: size and
-/// modification time for local files, the strong ETag for WebDAV files. The
-/// store is cleared after a fully verified sync, so a normal sync still reads
-/// every local file; only a resumed scan relies on the metadata match, and the
-/// final verification (which never reuses entries) re-reads everything.
+/// modification time for local files, the WebDAV ETag for remote files. The
+/// store is cleared after a fully verified sync; the baseline covers longer-
+/// lived reuse, and the final verification reuses both stores' metadata to
+/// avoid rereading unchanged content.
 abstract interface class ScanCheckpoint {
   String? localHash(
     SyncPath path, {
@@ -316,6 +316,7 @@ final class BaselineEntry {
     required this.remoteEtag,
     required this.remoteSize,
     this.localSize,
+    this.remoteModifiedMs,
     String? remoteSha256,
     this.comparisonHash,
   }) : remoteSha256 = remoteSha256 ?? sha256;
@@ -326,6 +327,10 @@ final class BaselineEntry {
   final int? localSize;
   final int localModifiedMs;
   final String? remoteEtag;
+
+  /// WebDAV Last-Modified in milliseconds, used when the server does not
+  /// provide a usable ETag.
+  final int? remoteModifiedMs;
   final int remoteSize;
 }
 
@@ -459,6 +464,7 @@ final class PendingOperation {
     required this.expectedLocalHash,
     required this.expectedRemoteHash,
     required this.expectedSize,
+    this.expectedComparisonHash,
     required this.previousLocalHash,
     required this.previousRemoteHash,
     required this.previousRemoteEtag,
@@ -478,6 +484,7 @@ final class PendingOperation {
   final String? expectedLocalHash;
   final String? expectedRemoteHash;
   final int expectedSize;
+  final String? expectedComparisonHash;
   final String? previousLocalHash;
   final String? previousRemoteHash;
   final String? previousRemoteEtag;

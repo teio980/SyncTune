@@ -12,7 +12,7 @@ import 'sync_model.dart';
 import 'sync_diagnostics.dart';
 
 final class WebDavClient {
-  WebDavClient({Dio? dio})
+  WebDavClient({Dio? dio, this.scanCacheBudgetBytes = 2 * 1024 * 1024 * 1024})
     : _dio =
           dio ??
           Dio(
@@ -26,6 +26,12 @@ final class WebDavClient {
           );
 
   final Dio _dio;
+
+  /// Upper bound for remote content kept on disk after a scan read it. A kept
+  /// copy is reused as the transfer source, so a changed WebDAV file is
+  /// downloaded once instead of once to hash and again to copy. Files beyond
+  /// the budget are only hashed, which bounds temporary disk use on phones.
+  final int scanCacheBudgetBytes;
 
   Uri _endpoint(SyncSettings settings) {
     final uri = Uri.tryParse(settings.serverUrl.trim());
@@ -342,6 +348,7 @@ final class WebDavClient {
     final output = <SyncFile>[];
     final occupiedPaths = <SyncOccupiedPath>[];
     final seen = <String>{};
+    var cachedBytes = 0;
     while (queue.isNotEmpty) {
       token.throwIfCancelled();
       final current = queue.removeLast();
@@ -355,7 +362,7 @@ final class WebDavClient {
           HttpHeaders.contentTypeHeader: 'application/xml; charset=utf-8',
         },
         data: utf8.encode(
-          '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>',
+          '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>',
         ),
       );
       if (response.statusCode != 207) {
@@ -462,30 +469,42 @@ final class WebDavClient {
         await onMusicFile?.call(path);
         final isFlac = path.name.toLowerCase().endsWith('.flac');
         final canReuseBaseline =
-            _isStrongEtag(etag) &&
-            saved?.remoteEtag == etag &&
-            (!isFlac || saved?.comparisonHash != null);
+            saved != null &&
+            (!isFlac || saved.comparisonHash != null) &&
+            _matchesRemoteValidator(
+              saved,
+              etag: etag,
+              length: entry.length,
+              modifiedMs: entry.modifiedMs,
+            );
         if (canReuseBaseline) {
           SyncDiagnostics.record('remote_scan', {
             'path': path.value,
             'reuse': 'baseline',
             'etag': etag,
-            'sha256': saved?.sha256,
+            'sha256': saved.remoteSha256,
             'size': entry.length,
+            'modifiedMs': entry.modifiedMs,
+            'validator': _isStrongEtag(etag)
+                ? 'strong_etag'
+                : _hasEtag(etag)
+                ? 'weak_etag'
+                : 'last_modified',
           });
           output.add(
             SyncFile(
               path: path,
-              sha256: saved!.remoteSha256,
+              sha256: saved.remoteSha256,
               size: entry.length ?? saved.remoteSize,
               etag: etag,
+              modifiedMs: saved.remoteModifiedMs ?? entry.modifiedMs ?? 0,
               comparisonHash: saved.comparisonHash,
             ),
           );
           continue;
         }
         final listedLength = entry.length;
-        final checkpointed = !isFlac && _isStrongEtag(etag)
+        final checkpointed = !isFlac && _hasEtag(etag)
             ? checkpoint?.remoteFile(path, etag: etag!, size: listedLength)
             : null;
         if (checkpointed != null) {
@@ -495,6 +514,7 @@ final class WebDavClient {
             'etag': etag,
             'sha256': checkpointed.sha256,
             'size': checkpointed.size,
+            'modifiedMs': entry.modifiedMs,
           });
           output.add(
             SyncFile(
@@ -502,6 +522,7 @@ final class WebDavClient {
               sha256: checkpointed.sha256,
               size: checkpointed.size,
               etag: etag,
+              modifiedMs: entry.modifiedMs ?? 0,
             ),
           );
           continue;
@@ -512,15 +533,28 @@ final class WebDavClient {
           'etag': etag,
           'strongEtag': _isStrongEtag(etag),
           'size': entry.length,
+          'modifiedMs': entry.modifiedMs,
           'baselinePresent': saved != null,
           'baselineEtag': saved?.remoteEtag,
+          'baselineModifiedMs': saved?.remoteModifiedMs,
           'baselineHash': saved?.sha256,
           'reason': saved == null
               ? 'no_baseline'
-              : !_isStrongEtag(etag)
-              ? 'no_strong_etag'
-              : 'etag_changed',
+              : isFlac && saved.comparisonHash == null
+              ? 'missing_comparison'
+              : !_hasEtag(etag) &&
+                    (entry.modifiedMs == null || entry.modifiedMs! <= 0)
+              ? 'no_validator'
+              : 'validator_changed',
         });
+        final keep =
+            listedLength != null &&
+                listedLength >= 0 &&
+                cachedBytes + listedLength <= scanCacheBudgetBytes
+            ? File(
+                '${cacheDirectory.path}${Platform.pathSeparator}scan-${_temporaryId()}.part',
+              )
+            : null;
         final hashed = await _hashRemote(
           settings,
           path,
@@ -528,14 +562,15 @@ final class WebDavClient {
           purpose: 'scan_hash',
           etag: etag,
           expectedLength: entry.length,
+          keepAs: keep,
           onBytes: onBytes == null
               ? null
               : (bytes) async {
                   await onBytes(path, bytes);
                 },
         );
-        if (_isStrongEtag(etag) &&
-            (hashed.etag == null || hashed.etag == etag)) {
+        if (keep != null) cachedBytes += hashed.length;
+        if (_hasEtag(etag) && (hashed.etag == null || hashed.etag == etag)) {
           checkpoint?.recordRemote(
             path,
             sha256: hashed.sha256,
@@ -549,6 +584,8 @@ final class WebDavClient {
             sha256: hashed.sha256,
             size: hashed.length,
             etag: hashed.etag ?? etag,
+            modifiedMs: entry.modifiedMs ?? 0,
+            cachedFile: keep,
             comparisonHash: hashed.comparisonHash,
           ),
         );
@@ -597,6 +634,7 @@ final class WebDavClient {
     var isCollection = false;
     String? etag;
     int? length;
+    int? modifiedMs;
     final propstats = response.children.whereType<XmlElement>().where(
       (element) =>
           element.name.namespaceUri == 'DAV:' &&
@@ -654,6 +692,20 @@ final class WebDavClient {
               }
             }
             break;
+          case 'getlastmodified':
+            // Used only as a fallback cache validator when the server does
+            // not provide an ETag. Non-HTTP dates are ignored rather than
+            // failing the whole scan.
+            final raw = property.innerText.trim();
+            if (raw.isNotEmpty) {
+              try {
+                modifiedMs = HttpDate.parse(raw).millisecondsSinceEpoch;
+              } on FormatException {
+                // A few WebDAV servers return ISO 8601 instead of HTTP-date.
+                modifiedMs = DateTime.tryParse(raw)?.millisecondsSinceEpoch;
+              }
+            }
+            break;
         }
       }
     }
@@ -667,7 +719,12 @@ final class WebDavClient {
         'The WebDAV server returned an invalid content length for "$pathForError".',
       );
     }
-    return _DavEntry(isCollection: isCollection, etag: etag, length: length);
+    return _DavEntry(
+      isCollection: isCollection,
+      etag: etag,
+      length: length,
+      modifiedMs: modifiedMs,
+    );
   }
 
   static List<String>? _relativeSegments(Uri root, Uri target) {
@@ -809,6 +866,7 @@ final class WebDavClient {
     required String purpose,
     String? etag,
     int? expectedLength,
+    File? keepAs,
     Future<void> Function(int bytes)? onBytes,
   }) async {
     for (var attempt = 0; ; attempt++) {
@@ -820,6 +878,7 @@ final class WebDavClient {
           purpose: purpose,
           etag: etag,
           expectedLength: expectedLength,
+          keepAs: keepAs,
           onBytes: onBytes,
         );
       } on SyncFailure catch (error) {
@@ -843,6 +902,7 @@ final class WebDavClient {
     required String purpose,
     String? etag,
     int? expectedLength,
+    File? keepAs,
     Future<void> Function(int bytes)? onBytes,
   }) async {
     SyncDiagnostics.record('download_start', {
@@ -850,6 +910,7 @@ final class WebDavClient {
       'purpose': purpose,
       'etag': etag,
       'expectedBytes': expectedLength,
+      'keep': keepAs != null,
     });
     final headers = <String, String>{};
     if (_isStrongEtag(etag)) headers[HttpHeaders.ifMatchHeader] = etag!;
@@ -880,13 +941,21 @@ final class WebDavClient {
         ? FlacComparisonHasher()
         : null;
     var length = 0;
+    final sink = keepAs?.openWrite();
+    var kept = false;
     try {
       await _forEachChunk(body.stream, token, (chunk) async {
         converter.add(chunk);
         comparison?.add(chunk);
+        sink?.add(chunk);
         length += chunk.length;
         await onBytes?.call(chunk.length);
       });
+      if (sink != null) {
+        await sink.flush();
+        await sink.close();
+      }
+      kept = true;
     } on SyncCancelled {
       SyncDiagnostics.record('download_failed', {
         'path': path.value,
@@ -926,9 +995,17 @@ final class WebDavClient {
         path: path,
         retryable: true,
       );
+    } finally {
+      if (!kept && keepAs != null) {
+        try {
+          await sink?.close();
+        } catch (_) {}
+        if (await keepAs.exists()) await keepAs.delete();
+      }
     }
     converter.close();
     if (expectedLength != null && expectedLength != length) {
+      if (keepAs != null && await keepAs.exists()) await keepAs.delete();
       throw SyncFailure(
         'WebDAV content length changed while it was being read.',
         path: path,
@@ -993,21 +1070,27 @@ final class WebDavClient {
     if (metadata == null) return null;
     final saved = baseline[path];
     final isFlac = path.name.toLowerCase().endsWith('.flac');
-    if (_isStrongEtag(metadata.etag) &&
-        saved?.remoteEtag == metadata.etag &&
-        (!isFlac || saved?.comparisonHash != null)) {
+    if (saved != null &&
+        (!isFlac || saved.comparisonHash != null) &&
+        _matchesRemoteValidator(
+          saved,
+          etag: metadata.etag,
+          length: metadata.length,
+          modifiedMs: metadata.modifiedMs,
+        )) {
       SyncDiagnostics.record('remote_inspect', {
         'path': path.value,
         'purpose': purpose,
         'reuse': 'baseline',
         'etag': metadata.etag,
-        'sha256': saved?.sha256,
+        'sha256': saved.sha256,
       });
       return SyncFile(
         path: path,
-        sha256: saved!.remoteSha256,
+        sha256: saved.remoteSha256,
         size: metadata.length ?? saved.remoteSize,
         etag: metadata.etag,
+        modifiedMs: saved.remoteModifiedMs ?? metadata.modifiedMs ?? 0,
         comparisonHash: saved.comparisonHash,
       );
     }
@@ -1024,7 +1107,51 @@ final class WebDavClient {
       sha256: read.sha256,
       size: read.length,
       etag: read.etag ?? metadata.etag,
+      modifiedMs: metadata.modifiedMs ?? 0,
       comparisonHash: read.comparisonHash,
+    );
+  }
+
+  /// Confirms an upload this client just sent.
+  ///
+  /// The PUT body was the staged file, whose SHA-256 was verified before it
+  /// was sent, and the server accepted exactly [expectedLength] bytes. A
+  /// metadata check therefore confirms the stored file without downloading it
+  /// again. A server that does not report the size, or reports a different
+  /// one, falls back to reading the content back.
+  Future<SyncFile?> confirmUpload(
+    SyncSettings settings,
+    SyncPath path,
+    String expectedHash,
+    int expectedLength,
+    Directory cacheDirectory,
+    CancellationToken token,
+  ) async {
+    final metadata = await _metadata(settings, path, token);
+    if (metadata == null) return null;
+    if (metadata.length == expectedLength) {
+      SyncDiagnostics.record('remote_inspect', {
+        'path': path.value,
+        'purpose': 'upload_verification',
+        'reuse': 'uploaded_length',
+        'etag': metadata.etag,
+        'size': metadata.length,
+      });
+      return SyncFile(
+        path: path,
+        sha256: expectedHash,
+        size: expectedLength,
+        etag: metadata.etag,
+        modifiedMs: metadata.modifiedMs ?? 0,
+      );
+    }
+    return inspect(
+      settings,
+      path,
+      const <SyncPath, BaselineEntry>{},
+      cacheDirectory,
+      token,
+      purpose: 'upload_verification',
     );
   }
 
@@ -1065,27 +1192,8 @@ final class WebDavClient {
           path: path,
         );
       }
-      if (!_isStrongEtag(metadata.etag)) {
-        final checked = await _downloadToFile(
-          settings,
-          path,
-          Directory(File(backupPath).parent.path),
-          token,
-          purpose: 'pre_upload_weak_etag_check',
-          etag: metadata.etag,
-          expectedLength: metadata.length,
-        );
-        try {
-          if (checked.sha256 != previousHash) {
-            throw SyncFailure(
-              'The WebDAV target changed before upload; start a new scan.',
-              path: path,
-            );
-          }
-        } finally {
-          if (await checked.file.exists()) await checked.file.delete();
-        }
-      }
+      // Without a strong ETag, _preserveRemote has just downloaded the
+      // target and confirmed its SHA-256, so it is not downloaded again.
     }
     final currentMetadata = metadata;
     if (currentMetadata != null &&
@@ -1151,28 +1259,9 @@ final class WebDavClient {
       token,
       purpose: 'backup_before_delete',
     );
+    // Without a strong ETag, _preserveRemote has just downloaded the target
+    // and confirmed its SHA-256, so it is not downloaded again.
     final etag = metadata.etag;
-    if (!_isStrongEtag(etag)) {
-      final checked = await _downloadToFile(
-        settings,
-        path,
-        File(backupPath).parent,
-        token,
-        purpose: 'pre_delete_weak_etag_check',
-        etag: etag,
-        expectedLength: metadata.length,
-      );
-      try {
-        if (checked.sha256 != expectedHash) {
-          throw SyncFailure(
-            'The WebDAV delete target changed before deletion; start a new scan.',
-            path: path,
-          );
-        }
-      } finally {
-        if (await checked.file.exists()) await checked.file.delete();
-      }
-    }
     Response<List<int>> response;
     try {
       response = await _request<List<int>>(
@@ -1319,7 +1408,7 @@ final class WebDavClient {
         HttpHeaders.contentTypeHeader: 'application/xml; charset=utf-8',
       },
       data: utf8.encode(
-        '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>',
+        '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>',
       ),
     );
     final code = response.statusCode ?? 0;
@@ -1385,7 +1474,7 @@ final class WebDavClient {
         path: path,
       );
     }
-    return _RemoteMetadata(parsed.etag, parsed.length);
+    return _RemoteMetadata(parsed.etag, parsed.length, parsed.modifiedMs);
   }
 
   Future<void> ensureParents(
@@ -1573,9 +1662,10 @@ final class WebDavClient {
 }
 
 final class _RemoteMetadata {
-  const _RemoteMetadata(this.etag, this.length);
+  const _RemoteMetadata(this.etag, this.length, this.modifiedMs);
   final String? etag;
   final int? length;
+  final int? modifiedMs;
 }
 
 final class _HashResultWithEtag {
@@ -1596,14 +1686,53 @@ final class _DavEntry {
     required this.isCollection,
     required this.etag,
     required this.length,
+    required this.modifiedMs,
   });
   final bool isCollection;
   final String? etag;
   final int? length;
+  final int? modifiedMs;
 }
 
 bool _isStrongEtag(String? value) =>
     value != null && RegExp(r'^"[\x21\x23-\x7e\x80-\xff]*"$').hasMatch(value);
+
+bool _hasEtag(String? value) => value != null && value.isNotEmpty;
+
+/// Whether a listing or metadata response still identifies the content stored
+/// in [saved]. Strong ETags are authoritative. Weak ETags are accepted only
+/// together with the size and any Last-Modified value the server reports.
+/// Servers that send neither fall back to Last-Modified plus size, which is
+/// the same metadata-based cache validation used by desktop sync clients.
+bool _matchesRemoteValidator(
+  BaselineEntry saved, {
+  required String? etag,
+  required int? length,
+  required int? modifiedMs,
+}) {
+  if (_isStrongEtag(etag)) {
+    return saved.remoteEtag == etag;
+  }
+  if (_hasEtag(etag)) {
+    if (saved.remoteEtag != etag) return false;
+    if (length != null && length >= 0 && saved.remoteSize != length) {
+      return false;
+    }
+    if (modifiedMs != null &&
+        modifiedMs > 0 &&
+        saved.remoteModifiedMs != null &&
+        saved.remoteModifiedMs != modifiedMs) {
+      return false;
+    }
+    return true;
+  }
+  return modifiedMs != null &&
+      modifiedMs > 0 &&
+      saved.remoteModifiedMs == modifiedMs &&
+      length != null &&
+      length >= 0 &&
+      saved.remoteSize == length;
+}
 
 final class _HashResult {
   const _HashResult(this.sha256, this.length);
